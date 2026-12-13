@@ -27,8 +27,30 @@ Here is an example excerpt:
     OQ071220	Main genome/Eukaryota/Amorphea/Metazoa/Mollusca/Bivalvia/Mytiloida/Mytilidae/Dacrydium/Dacrydium vitreum	Dacrydium vitreum
     OQ071221	Main genome/Eukaryota/Amorphea/Metazoa/Mollusca/Bivalvia/Lucinida/Thyasiridae/Leptaxinus/Leptaxinus minutus	Leptaxinus minutus
 
-The third column is always ignored, but it generally matches the last item
-in the taxonomic path (second column).
+Every row must have exactly three columns, but the third column can be
+empty (the row then ends with a tab). Two more rules, inspired by the
+CREST3 parser, are applied to each row:
+
+* If the third column is not empty and differs from the last item in
+  the taxonomic path, it is added to the end of the path. It generally
+  matches the last item already.
+
+* If the last item of the path contains a word such as "environmental"
+  or "metagenome" (see `NON_TAXON_WORDS` below), that item is removed,
+  regardless of whether it came from the second or third column. This
+  is repeated until the last item is a real taxon.
+
+For instance, these rows all give the path `Main genome/Eukaryota/A/Vulpe/Vulpe cula`
+(the first row ends with a tab and an empty third column):
+
+    ABC123	Main genome/Eukaryota/A/Vulpe/Vulpe cula	
+    ABC123	Main genome/Eukaryota/A/Vulpe	Vulpe cula
+    ABC123	Main genome/Eukaryota/A/Vulpe/Vulpe cula	Vulpe cula
+    ABC123	Main genome/Eukaryota/A/Vulpe/Vulpe cula	Environmental sample from fox
+
+A sequence doesn't have to be named down to the species. Its accession is
+attached to whatever node its path ends on, even if other sequences continue
+below that node.
 
 The taxonomic path in the file uses the "/" character as a separator, but the
 "/" character appears many times within the name of different taxa,
@@ -93,6 +115,58 @@ Typically, you would call this script like this:
 # Built-in modules #
 import os, functools, csv, gzip
 
+# Constants #
+NON_TAXON_WORDS = ("environmental", "metagenome", "uncultured",
+                   "unidentified", "unknown", "enrichment")
+
+###############################################################################
+def is_non_taxon(name):
+    """
+    Returns True if the taxon name contains one of the `NON_TAXON_WORDS`,
+    ignoring case, such as "Environmental sample" or "marine metagenome".
+    """
+    name = name.lower()
+    return any(word in name for word in NON_TAXON_WORDS)
+
+def parse_row(row, row_num):
+    """
+    Takes one row of the TSV file as a list of strings, and returns
+    the accession along with the taxonomic path as a list of names.
+    See the explanations at the top of this file for the rules applied.
+    """
+    # Check that the row has three columns #
+    if len(row) != 3:
+        msg = ("The row %i does not contain three columns (the third "
+               "column can be empty but the tab before it is needed):\n%s")
+        raise Exception(msg % (row_num, row))
+    # Parse the row #
+    acc, path, name = (column.strip() for column in row)
+    # Check we have an accession #
+    if not acc:
+        msg = "The row %i does not contain an accession:\n%s"
+        raise Exception(msg % (row_num, row))
+    # Split the path into a list, skipping empty segments #
+    segments = [segment for segment in path.split('/') if segment.strip()]
+    # Check we have a path #
+    if not segments:
+        msg = "The row %i does not contain a taxonomic path:\n%s"
+        raise Exception(msg % (row_num, row))
+    # Join numerical segments back with their preceding segments #
+    taxa = []
+    for segment in segments:
+        if segment.isdigit() and taxa: taxa[-1] += '/' + segment
+        else:                          taxa.append(segment)
+    # Add the name from the third column if it's not already at the end #
+    if name and name != taxa[-1]: taxa.append(name)
+    # Remove names at the end that are not real taxa #
+    while taxa and is_non_taxon(taxa[-1]): taxa.pop()
+    # Check something is left #
+    if not taxa:
+        msg = "The row %i has no real taxon left in its path:\n%s"
+        raise Exception(msg % (row_num, row))
+    # Return #
+    return acc, taxa
+
 ###############################################################################
 class AccessionTSV:
     """
@@ -115,8 +189,8 @@ class AccessionTSV:
             file_obj = gzip.open(self.tsv_path, 'rt')
         else:
             file_obj = open(self.tsv_path)
-        # Return the reader #
-        return csv.reader(file_obj, delimiter='\t')
+        # Return the reader (quotes in taxon names are kept as they are) #
+        return csv.reader(file_obj, delimiter='\t', quoting=csv.QUOTE_NONE)
 
     def __call__(self):
         assert self.tree
@@ -152,29 +226,10 @@ class AccessionTSV:
         self.root_node.add_prop('taxa', root_name)
         # Iterate over rows #
         for i, row in enumerate(self):
-            # Check that the row has three columns #
-            if len(row) != 3:
-                msg = "The row %i does not contain three columns:\n%s"
-                raise Exception(msg % (i+1, row))
-            # Parse the row (the full_name is ignored) #
-            acc, path, full_name = row
-            # Check we have an accession #
-            if not acc:
-                msg = "This row does not contain an accession:\n%s"
-                raise Exception(msg % row)
-            # Split the path into a list #
-            path = path.split('/')
-            # Check we have a path #
-            if not path:
-                msg = "This row does not contain a taxonomic path:\n%s"
-                raise Exception(msg % row)
-            # Join numerical segments back with their preceding segments #
-            fixed_path = []
-            for i, segment in enumerate(path):
-                if segment.isdigit() and i > 0:
-                    fixed_path[-1] = fixed_path[-1] + '/' + segment
-                else:
-                    fixed_path.append(segment)
+            # Skip blank lines #
+            if not row: continue
+            # Parse the row into an accession and a list of taxa #
+            acc, fixed_path = parse_row(row, i+1)
             # Always start from the same root node before looping #
             parent = self.root_node
             # Iterate over the path #
@@ -244,13 +299,16 @@ class MapFile(OutputFile):
     extension = '.map'
 
     def lines(self):
-        for leaf in self.acc_tsv.tree.traverse():
-            if not leaf.is_leaf(): continue
-            # Check if the leaf has an accession #
-            if leaf.get_prop('acc') is None: self.show_bad_leaf(leaf)
+        # Internal nodes can have accessions too, e.g. at the genus level #
+        for node in self.acc_tsv.tree.traverse():
+            acc_list = node.get_prop('acc')
+            # Every leaf must have an accession, but not other nodes #
+            if acc_list is None:
+                if node.is_leaf: self.show_bad_leaf(node)
+                continue
             # Return the line (support multiple accessions too) #
-            for acc in leaf.get_prop('acc'):
-                yield str(leaf.name) + ',' + acc + '\n'
+            for acc in acc_list:
+                yield str(node.name) + ',' + acc + '\n'
 
     def show_bad_leaf(self, leaf):
         # List the parents #
@@ -284,7 +342,7 @@ class NamesFile(OutputFile):
                                                             topological=True)
         max_depth = int(max(depth(leaf)
                             for leaf in self.acc_tsv.tree.traverse()
-                            if leaf.is_leaf()))
+                            if leaf.is_leaf))
         # Build the dictionary #
         result = {d: round((0.99 - 0.02 * (max_depth - d)), 2)
                   for d in range(3, max_depth + 1)}
